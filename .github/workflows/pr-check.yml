@@ -101,11 +101,14 @@ jobs:
             PR_THREAD_COUNT=$(gh api repos/$GH_REPO/pulls/$PR_NUM/comments \
                 --jq '[.[] | select(.position != null)] | length')
 
+            PR_FILES=$(gh pr view "$PR_NUM" --json files --jq '.files[].path')
+
             COMMIT_COUNT="(gh api repos/$GH_REPO/pulls/$PR_NUM --jq '.commits')"
 
             CONTAINS_MASTER=$(gh api repos/$GH_REPO/pulls/$PR_NUM/commits --jq '.[1] | (.commit.author.email == "mclasen@redhat.com" and .commit.message == "Add some instructions")')
 
             BLOCKED=0
+            CHECKLIST_FAILED=0
             REVIEW_COMMENT_LINES=()
 
             gh pr view $PR_NUM --json isDraft --jq '.isDraft' | grep -q false && \
@@ -156,8 +159,20 @@ jobs:
 
             if [ "$EXIT_CODE" -ne 0 ]; then
               echo "PR title validation failed"
-              REVIEW_COMMENT_LINES+=("- PR title is `Add $FLATPAK_ID`")
+              REVIEW_COMMENT_LINES+=('- PR title is "Add $FLATPAK_ID"')
               BLOCKED=1
+            fi
+
+            if echo "$PR_FILES" | grep -qE '.*/flathub\.json$'; then
+              echo "flathub.json not at toplevel"
+              BLOCKED=1
+              REVIEW_COMMENT_LINES+=("- flathub.json file is at toplevel")
+            fi
+
+            if ! echo "$PR_FILES" | grep -qE '^[^/]+\.(ya?ml|json)$'; then
+              echo "No JSON/YAML files at toplevel"
+              BLOCKED=1
+              REVIEW_COMMENT_LINES+=("- Flatpak manifest is at toplevel")
             fi
 
             CHECKLIST_PRESENT=$(printf "%s\n" "$PR_BODY" | grep -cE '^- ?\[[xX]\] [A-Za-z]+' || true)
@@ -167,11 +182,11 @@ jobs:
 
             if [ "$CHECKLIST_PRESENT" -eq 0 ]; then
               echo "No checklist present in PR body"
-              REVIEW_COMMENT_LINES+=("- All [checklists](https://github.com/flathub/flathub/blob/master/.github/pull_request_template.md?plain=1) are completed")
+              CHECKLIST_FAILED=1
               BLOCKED=1
             elif [ "$UNCHECKED" -gt 0 ]; then
               echo "Checklist incomplete in PR body"
-              REVIEW_COMMENT_LINES+=("- All [checklists](https://github.com/flathub/flathub/blob/master/.github/pull_request_template.md?plain=1) are completed")
+              CHECKLIST_FAILED=1
               BLOCKED=1
             fi
 
@@ -180,8 +195,16 @@ jobs:
 
             if [ -z "$REQUIRED_CHECKED" ]; then
               echo "Required checklist not found in PR body"
-              REVIEW_COMMENT_LINES+=("- All [checklists](https://github.com/flathub/flathub/blob/master/.github/pull_request_template.md?plain=1) are completed")
+              CHECKLIST_FAILED=1
               BLOCKED=1
+            fi
+
+            if [ "$CHECKLIST_FAILED" -eq 1 ]; then
+              REVIEW_COMMENT_LINES+=("- All [checklists](https://github.com/flathub/flathub/blob/master/.github/pull_request_template.md?plain=1) are present in PR body and are completed")
+            fi
+
+            if [ "$BLOCKED" -eq 1 ]; then
+              REVIEW_COMMENT_LINES+=("- The [requirements](https://docs.flathub.org/docs/for-app-authors/requirements) and [submission process](https://docs.flathub.org/docs/for-app-authors/submission) have been followed")
             fi
 
             echo "BLOCKED is set to $BLOCKED"
@@ -226,12 +249,11 @@ jobs:
               echo "Nothing to do"
               start_build
             fi
-            if [ "$BLOCKED" -eq 1 ] \
-              && label_exists_any "pr-check-blocked" "blocked" \
+            if label_exists_any "pr-check-blocked" "blocked" \
               && ! comment_exists_any "$BUILD_SUCCESS_COMMENT" \
-              && [ "$(echo "$PR_COMMENTS" | grep -E -c 'Test build.*failed')" -gt 10 ]; then
+              && [ "$(echo "$PR_COMMENTS" | grep -E -c 'Test build.*failed')" -gt 5 ]; then
                 echo "PR is blocked and too many failing builds. Locking"
-                gh pr comment "$PR_NUM" --body "$LOCKED_COMMENT"
+                gh pr comment "$PR_NUM" --body "$LOCKED_COMMENT" || true
                 gh pr lock "$PR_NUM" || true
             fi
             if label_exists_any "awaiting-review" && [ "$PR_THREAD_COUNT" -gt 0 ]; then
@@ -255,7 +277,7 @@ jobs:
           BASE_REVIEW_COMMENT: |
             This pull request is temporarily marked as blocked as some
             automated checks failed on it. Please make sure the
-            following are items are done:
+            following items are done:
           LOCKED_COMMENT: >
             This pull request is marked as blocked and has too many
             builds failing. Locking this PR temporarily. Please build
